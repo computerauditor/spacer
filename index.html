@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Chrono-Strike: Neon Edition</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; }
+        #input_video { display: none; }
+
+        /* UI LAYOUT */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; user-select: none;
+        }
+
+        /* CALIBRATION OVERLAY */
+        #calibration-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0, 5, 10, 0.95);
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            z-index: 10;
+        }
+        .scanner-ring {
+            width: 300px; height: 300px;
+            border: 4px dashed #00ffff; border-radius: 50%;
+            animation: spin 10s linear infinite;
+            display: flex; align-items: center; justify-content: center;
+            box-shadow: 0 0 30px rgba(0, 255, 255, 0.2);
+        }
+        #calib-msg {
+            margin-top: 20px; font-size: 24px; color: #00ffff; letter-spacing: 2px;
+            text-shadow: 0 0 10px #00ffff;
+        }
+        #calib-progress {
+            width: 300px; height: 6px; background: #333; margin-top: 15px; border-radius: 3px;
+        }
+        #calib-bar {
+            width: 0%; height: 100%; background: #00ff00; border-radius: 3px; transition: width 0.1s;
+        }
+
+        /* HUD */
+        #hud-top {
+            display: flex; justify-content: space-between; padding: 30px;
+            opacity: 0; transition: opacity 1s; /* Hidden until game starts */
+        }
+        .hud-stat {
+            font-size: 30px; font-weight: 800; color: #fff;
+            text-shadow: 0 0 15px #ff00ff;
+        }
+        
+        /* ABILITY INDICATORS */
+        #abilities {
+            position: absolute; bottom: 30px; width: 100%;
+            display: flex; justify-content: center; gap: 40px;
+            opacity: 0; transition: opacity 1s;
+        }
+        .ability-card {
+            background: rgba(0,0,0,0.5); border: 2px solid #444;
+            padding: 15px 30px; border-radius: 12px; color: #888;
+            text-align: center; font-weight: bold;
+            transition: all 0.2s;
+        }
+        .ability-card.active {
+            border-color: #00ffff; color: #fff;
+            background: rgba(0, 255, 255, 0.2);
+            box-shadow: 0 0 25px rgba(0, 255, 255, 0.5);
+            transform: scale(1.1);
+        }
+        .key { font-size: 12px; display: block; margin-top: 5px; opacity: 0.7; }
+
+        /* TIME DILATION EFFECT OVERLAY */
+        #time-overlay {
+            position: absolute; top:0; left:0; width:100%; height:100%;
+            background: rgba(0, 100, 255, 0.1);
+            pointer-events: none; opacity: 0; transition: opacity 0.3s;
+            mix-blend-mode: overlay;
+        }
+
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+    </style>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <video id="input_video" playsinline></video>
+    
+    <div id="ui-layer">
+        <div id="calibration-screen">
+            <div class="scanner-ring">
+                <div style="font-size: 60px;">🖐️</div>
+            </div>
+            <div id="calib-msg">HOLD HAND OPEN TO CALIBRATE</div>
+            <div id="calib-progress"><div id="calib-bar"></div></div>
+        </div>
+
+        <div id="hud-top">
+            <div class="hud-stat" style="color: #00ffff">SCORE: <span id="score">0</span></div>
+            <div class="hud-stat" style="color: #ff0055">SHIELD: <span id="hp">100%</span></div>
+        </div>
+
+        <div id="abilities">
+            <div id="ab-slow" class="ability-card">
+                TIME DILATION
+                <span class="key">[ LEFT FIST ]</span>
+            </div>
+            <div id="ab-fire" class="ability-card">
+                PLASMA FIRE
+                <span class="key">[ RIGHT OPEN ]</span>
+            </div>
+        </div>
+    </div>
+    
+    <div id="time-overlay"></div>
+
+    <script>
+        // --- CONFIGURATION ---
+        const CONFIG = {
+            baseSpeed: 0.8,
+            slowSpeed: 0.1,     // Speed when Left Fist is held
+            fireRate: 6,        // Frames between shots
+            aimAssistAngle: 0.3 // Radians (approx 17 degrees)
+        };
+
+        const STATE = {
+            CALIBRATING: 0,
+            PLAYING: 1,
+            GAMEOVER: 2
+        };
+
+        let gameState = STATE.CALIBRATING;
+        let score = 0;
+        let health = 100;
+        let frame = 0;
+        let currentSpeed = CONFIG.baseSpeed;
+        
+        // Calibration Data
+        let calibCounter = 0;
+        let handRefSize = 0; // Will store the user's hand size (Wrist to Middle Finger)
+
+        // Scene Globals
+        let scene, camera, renderer;
+        let enemies = [];
+        let lasers = [];
+        let particles = [];
+        let stars;
+        
+        // Hand Tracking Data
+        const handsData = {
+            left: { x: 0, y: 0, gesture: 'none', mesh: null },
+            right: { x: 0, y: 0, gesture: 'none', mesh: null }
+        };
+
+        // --- 1. THREE.JS SETUP ---
+        function initScene() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x0a001a, 0.025);
+
+            camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.1, 200);
+            camera.position.set(0, 0, 8);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            // Enable glowing materials
+            renderer.toneMapping = THREE.ReinhardToneMapping;
+            document.body.appendChild(renderer.domElement);
+
+            // Lighting
+            const ambient = new THREE.AmbientLight(0x404040, 1.0);
+            scene.add(ambient);
+            
+            const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+            sun.position.set(0, 10, 5);
+            scene.add(sun);
+            
+            // Neon Grid Floor
+            const grid = new THREE.GridHelper(200, 50, 0xff00ff, 0x220033);
+            grid.position.y = -4;
+            grid.position.z = -50;
+            grid.scale.z = 5;
+            scene.add(grid);
+            
+            // Starfield Tunnel
+            const starGeo = new THREE.BufferGeometry();
+            const starCount = 1000;
+            const posArray = new Float32Array(starCount * 3);
+            for(let i=0; i<starCount*3; i++) {
+                posArray[i] = (Math.random() - 0.5) * 100;
+            }
+            starGeo.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+            const starMat = new THREE.PointsMaterial({color: 0xffffff, size: 0.1});
+            stars = new THREE.Points(starGeo, starMat);
+            scene.add(stars);
+
+            // Create Hand Avatars
+            handsData.left.mesh = createHandAvatar(0x00ffff);  // Cyan for Time
+            handsData.right.mesh = createHandAvatar(0xffaa00); // Orange for Fire
+        }
+
+        function createHandAvatar(color) {
+            const group = new THREE.Group();
+            
+            // Core
+            const core = new THREE.Mesh(
+                new THREE.OctahedronGeometry(0.3, 0),
+                new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true })
+            );
+            group.add(core);
+
+            // Glow Shell
+            const shell = new THREE.Mesh(
+                new THREE.IcosahedronGeometry(0.5, 1),
+                new THREE.MeshBasicMaterial({ 
+                    color: color, 
+                    transparent: true, 
+                    opacity: 0.4,
+                    wireframe: true
+                })
+            );
+            group.add(shell);
+            
+            scene.add(group);
+            return group;
+        }
+
+        // --- 2. GAME LOGIC ---
+
+        function spawnEnemy() {
+            const geo = new THREE.TetrahedronGeometry(1.0, 0);
+            const mat = new THREE.MeshPhongMaterial({ 
+                color: 0xff0055, 
+                emissive: 0xaa0022,
+                flatShading: true,
+                shininess: 100
+            });
+            const mesh = new THREE.Mesh(geo, mat);
+            
+            // Spiral spawn pattern
+            const angle = frame * 0.1;
+            const radius = 3 + Math.random() * 5;
+            mesh.position.set(
+                Math.cos(angle) * radius, 
+                Math.sin(angle) * radius, 
+                -80
+            );
+            
+            // Random Rotation Velocity
+            mesh.userData = { 
+                rotX: Math.random()*0.1, 
+                rotY: Math.random()*0.1 
+            };
+
+            scene.add(mesh);
+            enemies.push({ mesh: mesh, active: true });
+        }
+
+        function createExplosion(pos) {
+            // Simple particle burst
+            for(let i=0; i<8; i++) {
+                const geo = new THREE.BoxGeometry(0.2, 0.2, 0.2);
+                const mat = new THREE.MeshBasicMaterial({ color: 0xffaa00 });
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.position.copy(pos);
+                
+                const vel = new THREE.Vector3(
+                    (Math.random()-0.5), (Math.random()-0.5), (Math.random()-0.5)
+                ).normalize().multiplyScalar(0.5);
+
+                scene.add(mesh);
+                particles.push({ mesh: mesh, vel: vel, life: 1.0 });
+            }
+        }
+
+        function fireLaser(origin, target) {
+            const geo = new THREE.CylinderGeometry(0.05, 0.05, 4, 8);
+            const mat = new THREE.MeshBasicMaterial({ color: 0x00ffaa });
+            const mesh = new THREE.Mesh(geo, mat);
+            
+            mesh.position.copy(origin);
+            
+            // AIM ASSIST LOGIC
+            // Default direction: Straight forward
+            let dir = new THREE.Vector3(0, 0, -1);
+            
+            if (target) {
+                // Aim towards closest enemy
+                const targetDir = new THREE.Vector3().subVectors(target.position, origin).normalize();
+                // Blend straight shot with target shot (0.5 strength)
+                dir.lerp(targetDir, 0.8).normalize();
+            }
+
+            // Align cylinder to direction
+            mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+            
+            scene.add(mesh);
+            lasers.push({ mesh: mesh, dir: dir });
+        }
+
+        // --- 3. GESTURE PROCESSING ---
+        
+        function getDistance(p1, p2) {
+            return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+        }
+
+        function onResults(results) {
+            // Default visibility off
+            handsData.left.mesh.visible = false;
+            handsData.right.mesh.visible = false;
+
+            if (results.multiHandLandmarks) {
+                // Loop through hands
+                for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                    const landmarks = results.multiHandLandmarks[i];
+                    const handedness = results.multiHandedness[i].label; // "Left" or "Right"
+
+                    // Map Screen Coords to World Coords
+                    // MediaPipe X is flipped for selfie mode usually, but here:
+                    // x: 0 (left) -> 1 (right)
+                    let x = (0.5 - landmarks[9].x) * 20; 
+                    let y = (0.5 - landmarks[9].y) * 12;
+
+                    // Assign to correct hand object
+                    // Note: MediaPipe "Left" is usually the user's left hand (which appears on right of screen if mirrored)
+                    // We will trust the label but ensure coords map intuitively.
+                    let handObj = (handedness === 'Right') ? handsData.right : handsData.left;
+
+                    // Update Position (Lerp for smoothness)
+                    handObj.mesh.position.x += (x - handObj.mesh.position.x) * 0.3;
+                    handObj.mesh.position.y += (y - handObj.mesh.position.y) * 0.3;
+                    handObj.mesh.visible = true;
+
+                    // Calculate Hand Size (Wrist to Middle Finger Tip)
+                    const size = getDistance(landmarks[0], landmarks[12]);
+
+                    // --- STATE MACHINE ---
+                    
+                    if (gameState === STATE.CALIBRATING) {
+                        // Accumulate size data
+                        handRefSize = (handRefSize * calibCounter + size) / (calibCounter + 1);
+                        calibCounter++;
+                        
+                        // Update UI
+                        let progress = Math.min((calibCounter / 100) * 100, 100);
+                        document.getElementById('calib-bar').style.width = progress + "%";
+                        
+                        if (calibCounter > 100) {
+                            startGame();
+                        }
+                    } 
+                    else if (gameState === STATE.PLAYING) {
+                        // Gesture Detection based on Calibration
+                        // If current size is < 60% of open size -> FIST
+                        // If current size is > 80% of open size -> OPEN
+                        
+                        const ratio = size / handRefSize;
+                        
+                        if (ratio < 0.65) {
+                            handObj.gesture = 'fist';
+                            handObj.mesh.children[1].material.color.setHex(0xff0000); // Red
+                            handObj.mesh.scale.setScalar(0.8);
+                        } else {
+                            handObj.gesture = 'open';
+                            handObj.mesh.children[1].material.color.setHex(0x00ffff); // Blue
+                            handObj.mesh.scale.setScalar(1.2);
+                        }
+                    }
+                }
+            }
+        }
+
+        function startGame() {
+            gameState = STATE.PLAYING;
+            document.getElementById('calibration-screen').style.display = 'none';
+            document.getElementById('hud-top').style.opacity = 1;
+            document.getElementById('abilities').style.opacity = 1;
+        }
+
+        // --- 4. MAIN LOOP ---
+        function animate() {
+            requestAnimationFrame(animate);
+            if (gameState !== STATE.PLAYING) return;
+
+            frame++;
+
+            // 1. CHECK ABILITIES
+            
+            // Left Hand: TIME SLOW (If Fist)
+            let timeSlow = false;
+            if (handsData.left.mesh.visible && handsData.left.gesture === 'fist') {
+                timeSlow = true;
+            }
+
+            // Apply Time Dilation
+            let targetSpeed = timeSlow ? CONFIG.slowSpeed : CONFIG.baseSpeed;
+            currentSpeed += (targetSpeed - currentSpeed) * 0.1; // Smooth transition
+            
+            // Visual Effect for Time
+            document.getElementById('time-overlay').style.opacity = timeSlow ? 1 : 0;
+            document.getElementById('ab-slow').classList.toggle('active', timeSlow);
+
+            // Right Hand: FIRE (If Open)
+            let firing = false;
+            if (handsData.right.mesh.visible && handsData.right.gesture === 'open') {
+                firing = true;
+                if (frame % Math.floor(CONFIG.fireRate / currentSpeed) === 0) { // Fire rate adjusts with time? No, keep absolute or relative? 
+                    // Let's keep fire rate real-time, making you feel faster than enemies
+                    
+                    // FIND TARGET FOR AIM ASSIST
+                    let bestTarget = null;
+                    let minAngle = CONFIG.aimAssistAngle;
+                    
+                    enemies.forEach(e => {
+                        let dirToEnemy = new THREE.Vector3().subVectors(e.mesh.position, handsData.right.mesh.position).normalize();
+                        let angle = dirToEnemy.angleTo(new THREE.Vector3(0,0,-1)); // Angle from forward vector
+                        if(angle < minAngle) {
+                            minAngle = angle;
+                            bestTarget = e.mesh;
+                        }
+                    });
+
+                    fireLaser(handsData.right.mesh.position, bestTarget);
+                }
+            }
+            document.getElementById('ab-fire').classList.toggle('active', firing);
+
+            // 2. MOVE WORLD
+            
+            // Move Stars (Tunnel effect)
+            const positions = stars.geometry.attributes.position.array;
+            for(let i=2; i<positions.length; i+=3) {
+                positions[i] += currentSpeed * 2;
+                if(positions[i] > 10) positions[i] = -100;
+            }
+            stars.geometry.attributes.position.needsUpdate = true;
+
+            // Spawn Enemies
+            if (frame % Math.floor(60 / currentSpeed) === 0) spawnEnemy(); 
+            // Note: Spawning slows down when time slows down to maintain balance
+
+            // Update Lasers
+            for (let i = lasers.length - 1; i >= 0; i--) {
+                const l = lasers[i];
+                l.mesh.position.add(l.dir.clone().multiplyScalar(2.0)); // Lasers always fast
+                
+                // Cleanup
+                if (l.mesh.position.z < -100) {
+                    scene.remove(l.mesh);
+                    lasers.splice(i, 1);
+                    continue;
+                }
+
+                // Collision
+                for (let j = enemies.length - 1; j >= 0; j--) {
+                    const e = enemies[j];
+                    if (l.mesh.position.distanceTo(e.mesh.position) < 1.5) {
+                        // Boom
+                        createExplosion(e.mesh.position);
+                        scene.remove(e.mesh);
+                        enemies.splice(j, 1);
+                        scene.remove(l.mesh);
+                        lasers.splice(i, 1);
+                        score += 100;
+                        document.getElementById('score').innerText = score;
+                        break;
+                    }
+                }
+            }
+
+            // Update Enemies
+            for (let i = enemies.length - 1; i >= 0; i--) {
+                const e = enemies[i];
+                e.mesh.position.z += currentSpeed;
+                e.mesh.rotation.x += e.mesh.userData.rotX;
+                e.mesh.rotation.y += e.mesh.userData.rotY;
+
+                if (e.mesh.position.z > 5) {
+                    scene.remove(e.mesh);
+                    enemies.splice(i, 1);
+                    health -= 10;
+                    document.getElementById('hp').innerText = health + "%";
+                    
+                    // Screen shake maybe?
+                    document.body.style.background = '#300';
+                    setTimeout(()=>document.body.style.background = '#000', 50);
+
+                    if(health <= 0) {
+                        alert("GAME OVER. REFRESH TO RESTART.");
+                        gameState = STATE.GAMEOVER;
+                    }
+                }
+            }
+
+            // Update Particles
+            for(let i=particles.length-1; i>=0; i--) {
+                let p = particles[i];
+                p.mesh.position.add(p.vel);
+                p.mesh.scale.multiplyScalar(0.9);
+                p.life -= 0.05;
+                if(p.life <= 0) {
+                    scene.remove(p.mesh);
+                    particles.splice(i, 1);
+                }
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // --- 5. INITIALIZATION ---
+        initScene();
+
+        const videoElement = document.getElementById('input_video');
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        
+        hands.onResults(onResults);
+        
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 640, height: 480
+        });
+        
+        cameraUtils.start();
+        animate();
+
+        // Resize Handler
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+    </script>
+</body>
+</html>
